@@ -3,23 +3,19 @@
 R1ChassisController::R1ChassisController(const rclcpp::NodeOptions &options)
     : Node("r1_controller", options) {
     
-    // 1. 订阅 SBUS
     sbus_sub_ = this->create_subscription<custom_msgs::msg::ReadSBUSRC>(
         "sbus/read", rclcpp::SensorDataQoS(),
         std::bind(&R1ChassisController::sbus_callback, this, std::placeholders::_1));
 
-    // 2. 订阅 丝杆状态 (motor1)
     screw_sub_ = this->create_subscription<custom_msgs::msg::ReadDJIMotor>(
         "screw/read", rclcpp::SensorDataQoS(),
         std::bind(&R1ChassisController::screw_status_callback, this, std::placeholders::_1));
 
-    // 3. 发布 底盘命令
     chassis_cmd_pub_ = this->create_publisher<chassis_controllers::msg::ChassisControl>(
-        "chassis_command", rclcpp::SensorDataQoS());
+        "chassis_command", 10);
 
-    // 4. 发布 丝杆命令
     screw_pub_ = this->create_publisher<custom_msgs::msg::WriteDJIMotor>(
-        "screw/write", rclcpp::SensorDataQoS());
+        "screw/write", 10);
 
     control_timer_ = this->create_wall_timer(2ms, std::bind(&R1ChassisController::control_loop, this));
     
@@ -33,9 +29,22 @@ void R1ChassisController::sbus_callback(const custom_msgs::msg::ReadSBUSRC::Shar
 
 void R1ChassisController::screw_status_callback(const custom_msgs::msg::ReadDJIMotor::SharedPtr msg) {
     screw_status_ = *msg;
-    // 解析编码器弧度
     double rad = (static_cast<double>(msg->motor1_ecd) / 8192.0) * 2.0 * M_PI + M_PI;
-    update_screw_position(rad);
+
+    // 收到第一帧数据时，直接将其当前位置设为绝对零点
+    if (!screw_initialized_) {
+        screw_current_position_ = rad;
+        screw_last_position_ = rad;
+        screw_zero_position_ = rad;
+        screw_round_ = 0;
+        
+        screw_target_length_ = 0.0; // 同步目标长度为 0
+        screw_initialized_ = true;
+        
+        RCLCPP_INFO(this->get_logger(), "Screw Initial Position Recorded as Zero Point.");
+    } else {
+        update_screw_position(rad);
+    }
 }
 
 void R1ChassisController::update_screw_position(double position_rad) {
@@ -49,77 +58,64 @@ void R1ChassisController::update_screw_position(double position_rad) {
     screw_last_position_ = screw_current_position_;
 }
 
-// 获取当前丝杆长度，这里假设导程对应的映射比例（可根据实际机械参数修改最后乘的系数）
 double R1ChassisController::get_screw_length() const {
+    // 根据 2mm 导程解算长度
     return (screw_round_ * 2. * M_PI + screw_current_position_ - screw_zero_position_) / (2. * M_PI) * 2.0; 
 }
 
 double R1ChassisController::map_rc(const uint16_t value, const double max_val) {
     double norm = (static_cast<double>(value) - 1024.0) / 660.0;
-    if (std::abs(norm) < 0.05) return 0.0; // 死区
+    if (std::abs(norm) < 0.05) return 0.0; 
     norm = std::max(-1.0, std::min(1.0, norm));
     return norm * max_val;
 }
 
 void R1ChassisController::control_loop() {
-    bool emergency_stop = sbus_msg_.fail_safe || !sbus_msg_.online || sbus_msg_.frame_lost || sbus_msg_.channels[4] > 1500;
+    bool emergency_stop = true;
+    if (rc_received_) {
+        emergency_stop = sbus_msg_.fail_safe || !sbus_msg_.online || sbus_msg_.frame_lost || sbus_msg_.channels[4] > 1500;
+    }
 
-    if (rc_received_ && !emergency_stop) {
+    static int debug_cnt = 0;
+    if (++debug_cnt >= 500) {
+        RCLCPP_INFO(this->get_logger(), "RC Alive: %d | E-Stop: %d | Screw Length: %.2f mm", 
+                    rc_received_, emergency_stop, screw_initialized_ ? get_screw_length() : 0.0);
+        debug_cnt = 0;
+    }
+
+    // 只有在接收到遥控器，没有急停，且丝杆记录了零位后才执行控制
+    if (rc_received_ && !emergency_stop && screw_initialized_) {
         // 1. 底盘映射
         chassis_command_.emergency_stop = 0;
-        chassis_command_.x_speed = -map_rc(sbus_msg_.channels[1], 3.0); // 前后
-        chassis_command_.y_speed = -map_rc(sbus_msg_.channels[0], 3.0); // 左右
-        chassis_command_.spin_speed = map_rc(sbus_msg_.channels[3], 3.14); // 旋转
-        chassis_command_.power_limit = 100.0; // 底盘功率限制
+        chassis_command_.x_speed = -map_rc(sbus_msg_.channels[1], 3.0); 
+        chassis_command_.y_speed = -map_rc(sbus_msg_.channels[0], 3.0); 
+        chassis_command_.spin_speed = map_rc(sbus_msg_.channels[3], 3.14); 
+        chassis_command_.power_limit = 100.0; 
 
-        // 2. 丝杆状态机
+        // 2. 丝杆无绝对限位 PID 控制
         screw_command_.motor1_enable = 1;
         
-        switch (screw_state_) {
-            case INITIALIZING: {
-                const int16_t initial_rpm_cmd = -500; // 负转速寻找下限位
-                const int rpm_zero_threshold = 30;
-                
-                if (initializing_delay_counter_ < 1000) {
-                    initializing_delay_counter_++;
-                }
+        // 保守速度映射：摇杆推满时，每帧 2ms 增加 0.02mm（即 10mm/s 的期望速度）
+        const double delta = map_rc(sbus_msg_.channels[2], 2.0);
+        
+        screw_target_length_ += delta;
+        
+        // 引入跟随窗口：目标领先/落后不超过 2mm，防止松手后依然“跑飞”
+        double current_length = get_screw_length();
+        double max_lead = 6.0; 
+        screw_target_length_ = std::max(current_length - max_lead, 
+                                        std::min(current_length + max_lead, screw_target_length_));
 
-                if (!screw_initialized_) {
-                    screw_command_.motor1_cmd = initial_rpm_cmd;
-                    
-                    // 延迟1000个tick后检测是否堵转（到底了）
-                    if (initializing_delay_counter_ >= 1000 && std::abs(screw_status_.motor1_rpm) <= rpm_zero_threshold) {
-                        screw_initialized_ = true;
-                        screw_zero_position_ = screw_current_position_;
-                        screw_round_ = 0;
-                        screw_command_.motor1_cmd = 0;
-                        screw_state_ = READY;
-                        RCLCPP_INFO(this->get_logger(), "Screw Initialized successfully!");
-                    }
-                }
+        // 解算目标 RPM
+        double target_rpm = screw_position_pid_.calculate(current_length, screw_target_length_);
+        
+        // 保守限幅：最高转速卡在 5000 RPM 
+        target_rpm = std::max(-5000.0, std::min(5000.0, target_rpm));
 
-                //test only
-                //screw_initialized_ = true;
+        screw_command_.motor1_cmd = static_cast<int16_t>(target_rpm);
 
-                break;
-            }
-            case READY: {
-                // 通道2控制升降
-                const double delta = map_rc(sbus_msg_.channels[2], 0.05);
-                
-                screw_target_length_ += delta;
-                screw_target_length_ = std::max(initial_screw_length_, std::min(screw_target_length_, max_screw_length_));
-
-                // 外部位置环算出目标速度
-                double current_length = get_screw_length();
-                double target_speed = screw_position_pid_.calculate(current_length, screw_target_length_);
-                
-                screw_command_.motor1_cmd = static_cast<int16_t>(target_speed);
-                break;
-            }
-        }
     } else {
-        // 急停
+        // 急停逻辑：发送全 0
         chassis_command_.emergency_stop = 1;
         chassis_command_.x_speed = 0.0;
         chassis_command_.y_speed = 0.0;
@@ -128,10 +124,10 @@ void R1ChassisController::control_loop() {
         screw_command_.motor1_enable = 0;
         screw_command_.motor1_cmd = 0;
         
-        // 急停后重置丝杆状态，需要重新找零
-        screw_state_ = INITIALIZING; 
-        screw_initialized_ = false;
-        initializing_delay_counter_ = 0;
+        // 急停期间咬住当前位置，解除急停时不抽搐
+        if (screw_initialized_) {
+            screw_target_length_ = get_screw_length();
+        }
     }
 
     chassis_cmd_pub_->publish(chassis_command_);

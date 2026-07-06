@@ -23,10 +23,10 @@ def generate_launch_description():
             'wheel_motor_write_topic': 'wheel/write',
             'wheel_motor_read_topic': 'wheel/read',
             # 记得填入你的四个舵轮零位 ecd 值
-            'front_left_ecd_zero': 4000,  
-            'front_right_ecd_zero': 4000,
-            'back_left_ecd_zero': 4000,
-            'back_right_ecd_zero': 4000,
+            'front_left_ecd_zero': 595,  
+            'front_right_ecd_zero': 4064,
+            'back_left_ecd_zero': 1664,
+            'back_right_ecd_zero': 4268,
 
              # --- 3. 物理尺寸 (请根据 R1 实际情况修改) ---
             'wheel_radius': 0.060,  
