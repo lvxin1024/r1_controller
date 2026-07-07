@@ -89,7 +89,7 @@ void R1ChassisController::control_loop() {
         chassis_command_.emergency_stop = 0;
         chassis_command_.x_speed = -map_rc(sbus_msg_.channels[1], 3.0); 
         chassis_command_.y_speed = -map_rc(sbus_msg_.channels[0], 3.0); 
-        chassis_command_.spin_speed = map_rc(sbus_msg_.channels[3], 3.14); 
+        chassis_command_.spin_speed = -map_rc(sbus_msg_.channels[3], 3.14); 
         chassis_command_.power_limit = 100.0; 
 
         // 2. 丝杆无绝对限位 PID 控制
