@@ -19,7 +19,7 @@ R1ChassisController::R1ChassisController(const rclcpp::NodeOptions &options)
 
     control_timer_ = this->create_wall_timer(2ms, std::bind(&R1ChassisController::control_loop, this));
     
-    RCLCPP_INFO(this->get_logger(), "R1 Controller initialized. Waiting for RC...");
+    //RCLCPP_INFO(this->get_logger(), "R1 Controller initialized. Waiting for RC...");
 }
 
 void R1ChassisController::sbus_callback(const custom_msgs::msg::ReadSBUSRC::SharedPtr msg) {
@@ -41,7 +41,7 @@ void R1ChassisController::screw_status_callback(const custom_msgs::msg::ReadDJIM
         screw_target_length_ = 0.0; // 同步目标长度为 0
         screw_initialized_ = true;
         
-        RCLCPP_INFO(this->get_logger(), "Screw Initial Position Recorded as Zero Point.");
+        //RCLCPP_INFO(this->get_logger(), "Screw Initial Position Recorded as Zero Point.");
     } else {
         update_screw_position(rad);
     }
@@ -78,8 +78,8 @@ void R1ChassisController::control_loop() {
 
     static int debug_cnt = 0;
     if (++debug_cnt >= 500) {
-        RCLCPP_INFO(this->get_logger(), "RC Alive: %d | E-Stop: %d | Screw Length: %.2f mm", 
-                    rc_received_, emergency_stop, screw_initialized_ ? get_screw_length() : 0.0);
+        //RCLCPP_INFO(this->get_logger(), "RC Alive: %d | E-Stop: %d | Screw Length: %.2f mm", 
+        //            rc_received_, emergency_stop, screw_initialized_ ? get_screw_length() : 0.0);
         debug_cnt = 0;
     }
 
